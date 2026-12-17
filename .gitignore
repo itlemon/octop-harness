@@ -50,6 +50,7 @@ coverage.xml
 # IDE / editors
 .vscode/
 .idea/
+.openidea/
 *.swp
 *.swo
 *~

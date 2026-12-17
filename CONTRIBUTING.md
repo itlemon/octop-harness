@@ -2,6 +2,11 @@
 
 Thank you for your interest in contributing! This guide applies to the [Octop Harness](https://github.com/TencentCloud) ecosystem.
 
+> **Campus contributors:** this repository is the campus build (`itlemon/octop-harness`),
+> based on upstream release tags rather than forked. Branch, version/tag naming and
+> upstream-sync rules are in [`CAMPUS_AGENTS.md`](CAMPUS_AGENTS.md) (also applies to
+> 高校定制版贡献者：分支、版本号、tag 命名与同步上游规则见 `CAMPUS_AGENTS.md`).
+
 ## Getting started
 
 **Prerequisites:** Python 3.12+, [uv](https://docs.astral.sh/uv/)

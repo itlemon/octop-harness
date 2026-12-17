@@ -2,6 +2,11 @@
 
 Working handbook for AI coding agents in the `octop-harness` repository.
 
+> **Campus build? Read [`CAMPUS_AGENTS.md`](CAMPUS_AGENTS.md) first.** This repo is the
+> Octop campus build ([`itlemon/octop-harness`](https://github.com/itlemon/octop-harness)),
+> based on upstream tags — branch, version and tag rules (`v<upstream>-campus.N`,
+> `1.0.14+campus.N`) and the upstream sync workflow live there.
+
 > This file is **how to change this repo**. `src/octop_harness/builtin/md_files/AGENTS.md` (shipped in the library and copied into end-user workspaces) is **how to use the agent this library creates**. They are not the same document — do not mix them.
 
 ## 1. Collaboration principles
