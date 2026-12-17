@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import threading
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -57,6 +58,7 @@ class MemoryRuntime:
     ) -> None:
         self._config = config
         self._workspace_path = workspace_path
+        self._workspace = workspace
         self._model_factory = model_factory
         self._memory: Memory | None = None
         self._memory_key: MemoryIdentity | None = None
@@ -68,25 +70,98 @@ class MemoryRuntime:
         self._closed = False
         # Retired middleware can still have accepted work using this memory.
         self._live_middlewares: set[MemoryMiddleware] = set()
+        # CAMPUS-CUSTOM: per-turn namespaces (``memory_namespace_resolver``).
+        self._per_turn = config.memory_namespace_resolver is not None
+        self._default_namespace = str(config.memory_namespace or config.name or "").strip() or "octop-harness"
+        self._namespace_services: dict[str, MemoryService] = {}
+        self._namespace_identities: dict[str, MemoryIdentity] = {}
 
         if config.memory_enabled:
-            extraction_config = _extraction_service_config(config)
             self._memory = self._build_memory()
             self._llm_client = self._build_llm_client() if config.memory_aux_model_enabled else None
-            self._service = MemoryService(
-                self._memory,
-                llm=self._llm_client,
-                config=extraction_config,
-                host="octop-harness",
-                manual_documents_provider=(
-                    lambda: {
-                        name: (workspace.download_bytes(name) or b"").decode("utf-8")
-                        for name in ("USER.md", "MEMORY.md")
-                    }
-                )
-                if workspace is not None
-                else None,
+            self._service = self._make_service(self._memory)
+        self._service_resolver = self.service_for_configurable if self._per_turn else None
+        self._all_services = self.all_services if self._per_turn else None
+
+    def _make_service(self, memory: Memory) -> MemoryService:
+        workspace = self._workspace
+        return MemoryService(
+            memory,
+            llm=self._llm_client,
+            config=_extraction_service_config(self._config),
+            host="octop-harness",
+            manual_documents_provider=(
+                lambda: {
+                    name: (workspace.download_bytes(name) or b"").decode("utf-8") for name in ("USER.md", "MEMORY.md")
+                }
             )
+            if workspace is not None
+            else None,
+        )
+
+    def service_for_configurable(self, configurable: Mapping[str, Any]) -> MemoryService | None:
+        """Return the ``MemoryService`` for this turn (CAMPUS-CUSTOM).
+
+        Without ``memory_namespace_resolver`` this is the static service.
+        With one, the namespace is resolved from *configurable* (e.g. the
+        turn's ``user``); a resolver failure returns ``None`` so the turn runs
+        without memory instead of sharing the default namespace.
+        """
+        if not self._per_turn:
+            return self._service
+        if self._closed or self._service is None:
+            return None
+        resolver = self._config.memory_namespace_resolver
+        if resolver is None:  # pragma: no cover - guarded by _per_turn
+            return self._service
+        from octop_harness.isolation import resolve_memory_namespace
+
+        try:
+            namespace = resolve_memory_namespace(
+                resolver,
+                configurable,
+                default=self._default_namespace,
+            )
+        except Exception:
+            logger.warning("campus: memory namespace resolver failed; skipping memory", exc_info=True)
+            return None
+        if namespace == self._default_namespace:
+            return self._service
+        return self._service_for_namespace(namespace)
+
+    def _service_for_namespace(self, namespace: str) -> MemoryService | None:
+        with self._lifecycle_lock:
+            existing = self._namespace_services.get(namespace)
+            if existing is not None:
+                return existing
+            try:
+                identity = memory_identity(self._config, self._workspace_path, namespace=namespace)
+                if identity is not None:
+
+                    def _factory(ns: str = namespace) -> Memory:
+                        return self._construct_memory(ns)
+
+                    memory = shared_memory_store().acquire(identity, _factory)
+                    self._namespace_identities[namespace] = identity
+                else:
+                    memory = self._construct_memory(namespace)
+                service = self._make_service(memory)
+            except Exception:
+                logger.warning("campus: could not open memory namespace %s", namespace, exc_info=True)
+                return None
+            self._namespace_services[namespace] = service
+            return service
+
+    def all_services(self) -> list[MemoryService]:
+        """Default service plus every lazily resolved per-turn namespace."""
+        services: list[MemoryService] = []
+        seen: set[int] = set()
+        for service in (self._service, *self._namespace_services.values()):
+            if service is None or id(service) in seen:
+                continue
+            seen.add(id(service))
+            services.append(service)
+        return services
 
     @property
     def memory(self) -> Any | None:
@@ -107,6 +182,10 @@ class MemoryRuntime:
         """Return service-backed memory tools for the agent tool list."""
         if self._service is None:
             return []
+        if self._per_turn:
+            from octop_harness.memory.turn_context import TurnRoutedService
+
+            return list(build_memory_tools(TurnRoutedService(self)))  # type: ignore[arg-type]
         return list(build_memory_tools(self._service))
 
     def build_middleware(self) -> MemoryMiddleware | None:
@@ -159,6 +238,8 @@ class MemoryRuntime:
         maintenance_interval = 3600.0 if service is not None else 0.0
         kwargs: dict[str, Any] = {
             "service": service,
+            "service_resolver": self._service_resolver,
+            "all_services": self._all_services,
             "recall_inject_enabled": cfg.memory_recall_inject_enabled,
             "capture_enabled": cfg.memory_capture_enabled,
             "extract_idle_seconds": extract_idle_seconds,
@@ -235,6 +316,9 @@ class MemoryRuntime:
             middlewares = list(self._live_middlewares)
             self._live_middlewares.clear()
             key, memory = self._memory_key, self._memory
+            namespace_identities = list(self._namespace_identities.values())
+            self._namespace_identities.clear()
+            self._namespace_services.clear()
             self._memory_key = None
             self._memory = None
             self._service = None
@@ -247,6 +331,8 @@ class MemoryRuntime:
                 shared_memory_store().release(key)
             elif memory is not None:
                 close_memory_resources(memory)
+            for identity in namespace_identities:
+                shared_memory_store().release(identity)
 
         if not middlewares:
             release_memory()
@@ -284,10 +370,10 @@ class MemoryRuntime:
         self._memory_key = identity
         return shared_memory_store().acquire(identity, self._construct_memory)
 
-    def _construct_memory(self) -> Memory:
+    def _construct_memory(self, namespace: str | None = None) -> Memory:
         cfg = self._config
         spec = cfg.memory_backend
-        namespace = cfg.memory_namespace or cfg.name
+        namespace = namespace or cfg.memory_namespace or cfg.name
 
         if isinstance(spec, str):
             return Memory(

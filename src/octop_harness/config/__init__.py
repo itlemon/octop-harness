@@ -29,7 +29,7 @@ instance before passing it to ``HarnessAgent``).
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import InitVar, dataclass, field, fields
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -860,6 +860,17 @@ class HarnessAgentConfig:
     # use ``self.name`` so each agent gets its own isolated memory partition
     # by default (decision A: per-agent isolation).
     memory_namespace: str | None = None
+
+    # —— Campus: per-turn data isolation (see CAMPUS_AGENTS.md) ——
+    # Resolve the memory namespace per turn from the graph ``configurable``
+    # (e.g. ``{"user": "42"}``). ``None`` or a blank return falls back to
+    # ``memory_namespace`` / ``name``; a resolver that raises skips memory
+    # for that turn instead of sharing the default namespace.
+    memory_namespace_resolver: Callable[[Mapping[str, Any]], str | None] | None = None
+    # Workspace-relative directory the turn's filesystem write tools are
+    # confined to. Relative write paths land inside it. ``None`` (or a
+    # blank return) leaves the workspace unrestricted; raising fails closed.
+    write_root_resolver: Callable[[Mapping[str, Any]], str | None] | None = None
     # Auxiliary model (extractor / promotion / page regen). ``False`` → run
     # MemoryService without an LLM; capture + raw FTS recall still work,
     # extraction degrades to ``failure_reason``.
@@ -1117,6 +1128,8 @@ class HarnessAgentConfig:
             "permissions",
             "interrupt_on",
             "response_format",
+            "memory_namespace_resolver",
+            "write_root_resolver",
         },
     )
 

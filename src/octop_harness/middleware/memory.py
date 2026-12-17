@@ -49,6 +49,7 @@ from octop_harness.middleware.memory_recall import (
     replay_recall_snapshots,
     stamp_recall_snapshot,
 )
+from octop_harness.middleware.runtime import current_configurable
 
 # ~20MB at the default 4KB page size. Matches
 # octop_memory.pipeline.lifecycle.vacuum.MAINTENANCE_INCREMENTAL_VACUUM_PAGES.
@@ -375,10 +376,15 @@ class MemoryMiddleware(AgentMiddleware[Any, Any]):
         """Distinct name to avoid collision with deepagents' MemoryMiddleware."""
         return "HarnessMemoryMiddleware"
 
-    def __init__(
+    def __init__(  # noqa: PLR0915
         self,
         *,
         service: MemoryService | None = None,
+        # CAMPUS-CUSTOM: per-turn memory service (campus build). When set, it
+        # takes precedence over the static *service* and receives the turn's
+        # graph ``configurable``.
+        service_resolver: Callable[[dict[str, Any]], Any | None] | None = None,
+        all_services: Callable[[], list[Any]] | None = None,
         recall_inject_enabled: bool = True,
         recall_limit: int = 5,
         capture_enabled: bool = True,
@@ -398,6 +404,9 @@ class MemoryMiddleware(AgentMiddleware[Any, Any]):
         if jsonl_enabled and jsonl_dir is None:
             raise ValueError("jsonl_dir must be set when jsonl_enabled=True")
         self._service = service
+        self._service_resolver = service_resolver
+        self._all_services = all_services
+        self._session_services: dict[str, Any] = {}
         self._recall_inject_enabled = recall_inject_enabled
         self._recall_limit = recall_limit
         self._capture_enabled = capture_enabled
@@ -474,10 +483,23 @@ class MemoryMiddleware(AgentMiddleware[Any, Any]):
         # Arm the fixed-interval sweep once, at construction. Unlike the
         # idle watchdog (re-armed per turn) this runs on a steady cadence
         # regardless of activity.
-        if self._extract_interval_seconds > 0 and self._service is not None:
+        if self._extract_interval_seconds > 0 and self._has_service():
             self._arm_interval_extract()
-        if self._maintenance_interval_seconds > 0 and self._service is not None:
+        if self._maintenance_interval_seconds > 0 and self._has_service():
             self._arm_maintenance(delay=self._maintenance_initial_delay_seconds)
+
+    def _has_service(self) -> bool:
+        return self._service is not None or self._service_resolver is not None
+
+    def _resolve_service(self, configurable: dict[str, Any]) -> Any | None:
+        """Pick the ``MemoryService`` for *configurable* (CAMPUS-CUSTOM)."""
+        if self._service_resolver is None:
+            return self._service
+        try:
+            return self._service_resolver(configurable)
+        except Exception:
+            logger.warning("MemoryMiddleware service resolution failed", exc_info=True)
+            return None
 
     # ------------------------------------------------------------------
     # Hooks
@@ -493,8 +515,10 @@ class MemoryMiddleware(AgentMiddleware[Any, Any]):
         try:
             messages = _extract_messages(state)
             self._cursors[threading.get_ident()] = len(messages)
+            configurable = _get_configurable(runtime)
+            service = self._resolve_service(configurable)
             if (
-                self._service is not None
+                service is not None
                 and self._recall_inject_enabled
                 and messages
                 and isinstance(messages[-1], HumanMessage)
@@ -505,7 +529,12 @@ class MemoryMiddleware(AgentMiddleware[Any, Any]):
                     for path, body in state.get("memory_contents", {}).items()
                     if str(path).replace("\\", "/").rsplit("/", 1)[-1] in {"USER.md", "MEMORY.md"}
                 }
-                stamped = self._prepare_recall(messages[-1], runtime, manual_context=manual_context or None)
+                stamped = self._prepare_recall(
+                    messages[-1],
+                    runtime,
+                    manual_context=manual_context or None,
+                    service=service,
+                )
                 return {"messages": [stamped]}
         except Exception:  # pragma: no cover - never raise into the user turn; pylint: disable=broad-except
             logger.warning("MemoryMiddleware before_model failed", exc_info=True)
@@ -550,13 +579,16 @@ class MemoryMiddleware(AgentMiddleware[Any, Any]):
                 return
 
             configurable = _get_configurable(runtime)
+            service = self._resolve_service(configurable)
             thread_id = configurable.get("thread_id", "unknown")
             session_id = configurable.get("session_id") or thread_id
             self._remember_chat_model(configurable)
 
-            # Track session -> thread_ids for end_session().
+            # Track session -> thread_ids / service for end_session().
             with self._sessions_lock:
                 self._session_threads.setdefault(session_id, set()).add(thread_id)
+                if service is not None:
+                    self._session_services[session_id] = service
 
             # The user prompt that triggered this turn — include it so the
             # persisted transcript contains both sides of the exchange. It is
@@ -567,7 +599,7 @@ class MemoryMiddleware(AgentMiddleware[Any, Any]):
             visible = _filter_visible_messages(new_messages, trigger_user=trigger_user)
 
             if (
-                self._service is not None
+                service is not None
                 and self._capture_enabled
                 and visible
                 and configurable.get("octop_memory_capture_exclude") is not True
@@ -578,7 +610,7 @@ class MemoryMiddleware(AgentMiddleware[Any, Any]):
                         self.maintenance_status()["phase"],
                     )
                 else:
-                    self._submit_capture(visible, configurable)
+                    self._submit_capture(visible, configurable, service)
                     self._arm_idle_extract(session_id)
 
             if self._jsonl_enabled and self._jsonl_dir is not None:
@@ -601,6 +633,38 @@ class MemoryMiddleware(AgentMiddleware[Any, Any]):
 
     async def aafter_model(self, state: Any, runtime: Any) -> None:
         self.after_model(state, runtime)
+
+    # ------------------------------------------------------------------
+    # CAMPUS-CUSTOM: bind the turn's MemoryService for tool calls
+    # ------------------------------------------------------------------
+
+    def wrap_tool_call(self, request: Any, handler: Callable[[Any], Any]) -> Any:
+        if self._service_resolver is None:
+            return handler(request)
+        from octop_harness.memory.turn_context import (
+            reset_memory_turn_service,
+            set_memory_turn_service,
+        )
+
+        token = set_memory_turn_service(self._resolve_service(current_configurable(request)))
+        try:
+            return handler(request)
+        finally:
+            reset_memory_turn_service(token)
+
+    async def awrap_tool_call(self, request: Any, handler: Callable[[Any], Any]) -> Any:
+        if self._service_resolver is None:
+            return await handler(request)
+        from octop_harness.memory.turn_context import (
+            reset_memory_turn_service,
+            set_memory_turn_service,
+        )
+
+        token = set_memory_turn_service(self._resolve_service(current_configurable(request)))
+        try:
+            return await handler(request)
+        finally:
+            reset_memory_turn_service(token)
 
     # ------------------------------------------------------------------
     # Session-end extract trigger
@@ -626,7 +690,12 @@ class MemoryMiddleware(AgentMiddleware[Any, Any]):
         ``False`` for synchronous batch jobs / tests where determinism is
         required.
         """
-        service = self._service
+        with self._sessions_lock:
+            service = self._session_services.get(session_id)
+        if service is None:
+            if self._service_resolver is not None:
+                return
+            service = self._service
         if service is None:
             return
 
@@ -672,6 +741,7 @@ class MemoryMiddleware(AgentMiddleware[Any, Any]):
             finally:
                 with self._sessions_lock:
                     self._session_threads.pop(session_id, None)
+                    self._session_services.pop(session_id, None)
 
         self._submit_background(_run, label="extract", background=background)
 
@@ -680,7 +750,12 @@ class MemoryMiddleware(AgentMiddleware[Any, Any]):
     # ------------------------------------------------------------------
 
     def _prepare_recall(
-        self, message: HumanMessage, runtime: Any, *, manual_context: dict[str, str] | None = None
+        self,
+        message: HumanMessage,
+        runtime: Any,
+        *,
+        manual_context: dict[str, str] | None = None,
+        service: Any | None = None,
     ) -> HumanMessage:
         """Freeze success, empty recall, maintenance skip, or failure for this turn."""
         rendered = ""
@@ -690,14 +765,14 @@ class MemoryMiddleware(AgentMiddleware[Any, Any]):
             configurable = _get_configurable(runtime)
             thread_id = _opt_id(configurable, "thread_id")
             session_id = _opt_id(configurable, "session_id") or thread_id
+            recall_service = service if service is not None else self._service
             if self._maintenance_blocks_io():
                 logger.info("memory.recall skip: maintenance %s", self.maintenance_status()["phase"])
-            elif query:
-                assert self._service is not None  # gated by caller
+            elif query and recall_service is not None:
                 context_options: _RecallContextOptions = (
                     {"manual_context": manual_context} if manual_context is not None else {}
                 )
-                result = self._service.recall(
+                result = recall_service.recall(
                     query, thread_id=thread_id, session_id=session_id, limit=self._recall_limit, **context_options
                 )
                 rendered = getattr(result, "rendered", None) or ""
@@ -721,7 +796,12 @@ class MemoryMiddleware(AgentMiddleware[Any, Any]):
     # Write-path helpers
     # ------------------------------------------------------------------
 
-    def _submit_capture(self, visible: list[BaseMessage], configurable: dict[str, Any]) -> None:
+    def _submit_capture(
+        self,
+        visible: list[BaseMessage],
+        configurable: dict[str, Any],
+        service: Any | None = None,
+    ) -> None:
         """Capture a turn through ``MemoryService.capture_turn`` off-thread."""
         user_text, assistant_text = _split_user_assistant(visible)
         if not user_text and not assistant_text:
@@ -729,8 +809,9 @@ class MemoryMiddleware(AgentMiddleware[Any, Any]):
         thread_id = configurable.get("thread_id", "unknown")
         session_id = configurable.get("session_id") or thread_id
         user_id = configurable.get("user")
-        service = self._service
-        assert service is not None  # gated by caller
+        capture_service = service if service is not None else self._service
+        if capture_service is None:
+            return
 
         def _run() -> None:
             logger.debug(
@@ -741,7 +822,7 @@ class MemoryMiddleware(AgentMiddleware[Any, Any]):
                 len(user_text or ""),
                 len(assistant_text or ""),
             )
-            service.capture_turn(
+            capture_service.capture_turn(
                 user=user_text,
                 assistant=assistant_text,
                 session_id=session_id,
@@ -775,7 +856,7 @@ class MemoryMiddleware(AgentMiddleware[Any, Any]):
         been quiet for that long. No-op when the watchdog is disabled or no
         service is bound.
         """
-        if self._extract_idle_seconds <= 0 or self._service is None:
+        if self._extract_idle_seconds <= 0 or not self._has_service():
             return
         from octop_harness.observability.logging import current_log_agent_id
 
@@ -822,7 +903,7 @@ class MemoryMiddleware(AgentMiddleware[Any, Any]):
         middleware has been shut down. Each fire re-arms the next one so the
         cadence is steady regardless of conversation activity.
         """
-        if self._extract_interval_seconds <= 0 or self._service is None:
+        if self._extract_interval_seconds <= 0 or not self._has_service():
             return
         with self._interval_lock:
             if self._interval_stopped:
@@ -1060,14 +1141,34 @@ class MemoryMiddleware(AgentMiddleware[Any, Any]):
 
     def _submit_maintenance(self) -> None:
         """Run one maintenance tick off-thread. Overlapping ticks skip."""
-        if self._maintenance_interval_seconds <= 0 or self._service is None:
+        if self._maintenance_interval_seconds <= 0 or not self._has_service():
             return
-        service = self._service
+        services = self._service_snapshot()
+        if not services:
+            return
 
         def _run() -> None:
-            self._run_maintenance_tick(service)
+            for service in services:
+                self._run_maintenance_tick(service)
 
         self._submit_background(_run, label="maintenance")
+
+    def _service_snapshot(self) -> list[Any]:
+        """Default service plus per-turn namespace services (CAMPUS-CUSTOM)."""
+        services: list[Any] = []
+        seen: set[int] = set()
+        candidates: list[Any] = [self._service]
+        if self._all_services is not None:
+            try:
+                candidates.extend(self._all_services())
+            except Exception:
+                logger.warning("MemoryMiddleware all_services failed", exc_info=True)
+        for service in candidates:
+            if service is None or id(service) in seen:
+                continue
+            seen.add(id(service))
+            services.append(service)
+        return services
 
     @staticmethod
     def _run_reclaim_pass(memory: Any, *, run_gc: Any, nudge_vacuum: Any) -> None:

@@ -68,16 +68,22 @@ def resolve_backend_config(
 def memory_identity(
     config: HarnessAgentConfig,
     workspace_path: Path,
+    *,
+    namespace: str | None = None,
 ) -> MemoryIdentity | None:
     """Return a shareable identity, or ``None`` when this Memory must stay private.
 
     ``None`` means memory is off, or the backend is a live instance we do not
-    own (cannot key, cannot close on last-ref).
+    own (cannot key, cannot close on last-ref). *namespace* overrides the
+    configured static namespace (per-turn namespaces, campus build).
     """
     if not config.memory_enabled:
         return None
     spec = config.memory_backend
-    namespace = str(config.memory_namespace or config.name or "").strip() or "octop-harness"
+    if namespace is None:
+        namespace = str(config.memory_namespace or config.name or "").strip() or "octop-harness"
+    else:
+        namespace = str(namespace).strip() or "octop-harness"
     if isinstance(spec, str):
         backend_type = spec
         backend_config = resolve_backend_config(config, workspace_path, backend_type, config.memory_backend_config)

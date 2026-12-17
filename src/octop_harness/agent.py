@@ -242,6 +242,10 @@ class HarnessAgent:
         # subagent spec: subagents do not inherit the parent middleware
         # chain, so the instance is attached to each spec explicitly.
         self._file_capture = FileCaptureMiddleware(self._workspace, self._file_changes)
+        # CAMPUS-CUSTOM: per-turn write root (proposal 0021). Inserted before
+        # the filesystem guard so relative paths are re-based into the root
+        # before the guard turns them into absolute workspace paths.
+        self._write_root_middleware: Any | None = self._build_write_root_middleware()
 
         self._init_graph()
         self._init_protocols()
@@ -1632,6 +1636,15 @@ class HarnessAgent:
             tools.extend(self._mcp_tools)
         return tools
 
+    def _build_write_root_middleware(self) -> Any | None:
+        """CAMPUS-CUSTOM: build the per-turn write-root middleware when configured."""
+        resolver = self._config.write_root_resolver
+        if resolver is None:
+            return None
+        from octop_harness.isolation import WriteRootMiddleware
+
+        return WriteRootMiddleware(resolver, workspace=self._workspace)
+
     def _ask_user_active(self) -> bool:
         """Whether ``ask_user_question`` should be mounted and interrupted on.
 
@@ -1682,7 +1695,7 @@ class HarnessAgent:
             )
             return []
 
-    def _build_middleware(self) -> list[Any]:
+    def _build_middleware(self) -> list[Any]:  # noqa: PLR0912
         """Assemble the middleware chain in declared execution order.
 
         Order: bootstrap (front-loaded) → router → model_settings → session_header →
@@ -1727,6 +1740,9 @@ class HarnessAgent:
         # Filesystem tool boundary: always soften outside-root ValueError; apply
         # deny rules only when permissions are set on an execution backend.
         from octop_harness.middleware.filesystem_guard import FilesystemGuardMiddleware
+
+        if self._write_root_middleware is not None:
+            chain.append(self._write_root_middleware)
 
         fs_permissions = list(cfg.permissions) if cfg.permissions and spec_supports_execution(cfg.backend) else []
         root_dir, _virtual = self._peek_backend_mount()
@@ -1979,6 +1995,10 @@ class HarnessAgent:
             middleware = list(spec.get("middleware") or ())
             if self._file_capture not in middleware:
                 middleware.append(self._file_capture)
+            # CAMPUS-CUSTOM: subagents do not inherit the parent chain, so the
+            # per-turn write root must ride on the spec as well.
+            if self._write_root_middleware is not None and self._write_root_middleware not in middleware:
+                middleware.append(self._write_root_middleware)
             attached.append({**spec, "middleware": middleware})
         return attached
 
