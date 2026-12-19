@@ -69,6 +69,7 @@ _EXTRA_PATH_KEYS: dict[str, tuple[str, ...]] = {
     "read_env_file": ("file",),
     "write_env_file": ("file",),
     "browser_use": ("path",),
+    "desktop_screenshot": ("path",),
 }
 _PATH_KEYS: tuple[str, ...] = ("file_path", "path", "source", "destination")
 _PATHLESS_READ_DEFAULTS: frozenset[str] = frozenset({"ls", "glob", "grep"})

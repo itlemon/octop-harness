@@ -43,7 +43,7 @@ from octop_harness.builtin.tools.send_file import (
 
 if TYPE_CHECKING:
     from octop_harness.backends.workspace import BackendWorkspace
-from octop_harness.isolation import current_write_root
+from octop_harness.isolation import confine_turn_path
 
 _MSS_BACKENDS = ("xlib", "xgetimage", "default")
 
@@ -319,9 +319,13 @@ def build_desktop_screenshot_tool(workspace: BackendWorkspace) -> Any:
                 click a window to capture. Ignored on other platforms.
         """
         fragment = _resolve_screenshot_fragment(workspace, path)
-        root = current_write_root()
-        if root and not (fragment == root or fragment.startswith(root + "/")):
-            fragment = f"{root}/{fragment}"
+        # CAMPUS-CUSTOM: confine the final fragment (normalises ".." and
+        # rejects escapes) instead of only prefixing the scope root.
+        scoped, error = confine_turn_path(fragment, workspace)
+        if error is not None:
+            return f"Error: {error}"
+        if scoped is not None:
+            fragment = scoped
         _prepare_parent(workspace, fragment)
 
         local = _local_capture_path(workspace, fragment)

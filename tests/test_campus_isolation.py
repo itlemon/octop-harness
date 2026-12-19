@@ -246,6 +246,59 @@ class TestWriteRootMiddleware:
         assert seen[0]["file_path"] == "users/1/sub/pwn.txt"
         assert "base_dir" not in seen[0]
 
+    def test_desktop_screenshot_paths_are_confined(self, tmp_path: Path) -> None:
+        mw = self._mw(tmp_path, lambda _c: "users/1")
+        request = _request(
+            "desktop_screenshot",
+            {"path": "outbound/screenshots/shot.png"},
+        )
+        seen: list[dict[str, Any]] = []
+
+        def handler(item: ToolCallRequest) -> ToolMessage:
+            seen.append(dict(item.tool_call["args"]))
+            return ToolMessage(content="ok", name="desktop_screenshot", tool_call_id="call-1")
+
+        mw.wrap_tool_call(request, handler)
+        assert seen[0]["path"] == "users/1/outbound/screenshots/shot.png"
+
+        escape = _request(
+            "desktop_screenshot",
+            {"path": "outbound/../../../users/2/pwn.png"},
+        )
+
+        def deny(_item: ToolCallRequest) -> ToolMessage:
+            raise AssertionError("escaping screenshot path must not run")
+
+        result = mw.wrap_tool_call(escape, deny)
+        assert isinstance(result, ToolMessage)
+        assert result.status == "error"
+
+    def test_desktop_screenshot_tool_rejects_relative_escape(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import importlib
+
+        ds = importlib.import_module("octop_harness.builtin.tools.desktop_screenshot")
+        from octop_harness.backends.local_shell import LocalShellBackend
+        from octop_harness.backends.workspace import BackendWorkspace
+        from octop_harness.isolation import reset_write_root, set_write_root
+
+        ws = BackendWorkspace(LocalShellBackend(root_dir=str(tmp_path), virtual_mode=False), str(tmp_path))
+
+        def must_not_capture(*_args: Any, **_kwargs: Any) -> None:
+            raise AssertionError("an escaping screenshot path must not reach capture")
+
+        monkeypatch.setattr(ds, "_run_capture", must_not_capture)
+        tool = ds.build_desktop_screenshot_tool(ws)
+        token = set_write_root("users/1")
+        try:
+            result = tool.invoke({"path": "outbound/../../../users/2/pwn.png"})
+        finally:
+            reset_write_root(token)
+        assert isinstance(result, str)
+        assert result.startswith("Error")
+        assert not (tmp_path / "users" / "2" / "pwn.png").exists()
+
     def test_env_file_tools_are_scoped(self, tmp_path: Path) -> None:
         mw = self._mw(tmp_path, lambda _c: "users/1")
         request = _request("write_env_file", {"file": ".env", "updates": {"A": "B"}})
