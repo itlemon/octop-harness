@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from octop_harness.backends.workspace import BackendWorkspace
+from octop_harness.isolation import confine_turn_path, current_write_root
 from octop_harness.media.models import (
     GeneratedMedia,
     ImageGenerationRequest,
@@ -105,7 +106,11 @@ class WorkspaceMediaArtifactStore:
             extension = artifact.extension.strip(".") or "bin"
             item_prefix = f"{prefix}-preview" if artifact.role == "preview" else prefix
             filename = f"{item_prefix}-{timestamp}-{uuid4().hex[:12]}.{extension}"
-            path = str(PurePosixPath(self._output_dir) / kind / filename)
+            output_dir = self._output_dir
+            root = current_write_root()
+            if root:
+                output_dir = f"{root}/{output_dir}"
+            path = str(PurePosixPath(output_dir) / kind / filename)
             await self._workspace.aupload_bytes(path, artifact.data)
             local = await asyncio.to_thread(self._workspace.materialize_local, path)
             stored.append(
@@ -134,6 +139,11 @@ class WorkspaceMediaArtifactStore:
             if urlsplit(raw).scheme in {"http", "https", "data"}:
                 normalized.append(raw)
                 continue
+            scoped, error = confine_turn_path(raw, self._workspace)
+            if error is not None:
+                raise PermissionError(error)
+            if scoped is not None:
+                raw = scoped
             data = await self._workspace.adownload_bytes(raw)
             if data is None:
                 raise FileNotFoundError(f"reference image not found: {raw}")

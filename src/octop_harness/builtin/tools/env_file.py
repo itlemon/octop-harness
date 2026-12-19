@@ -15,6 +15,8 @@ from typing import TYPE_CHECKING, Annotated, Any
 from langchain_core.tools import StructuredTool
 from pydantic import Field
 
+from octop_harness.isolation import confine_turn_path
+
 if TYPE_CHECKING:
     from octop_harness.backends.workspace import BackendWorkspace
 
@@ -73,6 +75,11 @@ def build_env_file_tools(workspace: BackendWorkspace) -> list[StructuredTool]:
     ) -> str:
         try:
             file = _sanitize_env_file(file)
+            scoped, error = confine_turn_path(file, workspace)
+            if error is not None:
+                return _err(ValueError(error))
+            if scoped is not None:
+                file = scoped
             if not workspace.exists(file):
                 return _ok({"file": file, "exists": False, "values": {}})
             raw = workspace.read_text(file)
@@ -107,6 +114,11 @@ def build_env_file_tools(workspace: BackendWorkspace) -> list[StructuredTool]:
     ) -> str:
         try:
             file = _sanitize_env_file(file)
+            scoped, error = confine_turn_path(file, workspace)
+            if error is not None:
+                return _err(ValueError(error))
+            if scoped is not None:
+                file = scoped
             existing: dict[str, str] = {}
             if merge and workspace.exists(file):
                 raw = workspace.read_text(file)

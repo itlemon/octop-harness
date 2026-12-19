@@ -23,6 +23,8 @@ from typing import TYPE_CHECKING, Any
 
 from langchain_core.tools import ToolException, tool
 
+from octop_harness.isolation import confine_turn_path
+
 if TYPE_CHECKING:
     from octop_harness.backends.workspace import BackendWorkspace
 
@@ -82,6 +84,11 @@ def build_send_file_to_user_tool(workspace: BackendWorkspace) -> Any:
         Returns:
             A multimodal content block for the channel adapter.
         """
+        scoped, error = confine_turn_path(file_path, workspace)
+        if error is not None:
+            raise ToolException(error)
+        if scoped is not None:
+            file_path = scoped
         local = workspace.materialize_local(file_path)
         if local is not None and local.exists() and not local.is_file():
             raise _not_a_file_error(file_path)

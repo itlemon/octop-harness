@@ -75,6 +75,7 @@ class MemoryRuntime:
         self._default_namespace = str(config.memory_namespace or config.name or "").strip() or "octop-harness"
         self._namespace_services: dict[str, MemoryService] = {}
         self._namespace_identities: dict[str, MemoryIdentity] = {}
+        self._namespace_roots: dict[str, str | None] = {}
 
         if config.memory_enabled:
             self._memory = self._build_memory()
@@ -83,20 +84,24 @@ class MemoryRuntime:
         self._service_resolver = self.service_for_configurable if self._per_turn else None
         self._all_services = self.all_services if self._per_turn else None
 
-    def _make_service(self, memory: Memory) -> MemoryService:
+    def _make_service(self, memory: Memory, *, root: str | None = None) -> MemoryService:
         workspace = self._workspace
+        prefix = f"{root}/" if root else ""
+
+        def _documents() -> dict[str, str]:
+            if workspace is None:
+                return {}
+            return {
+                name: (workspace.download_bytes(f"{prefix}{name}") or b"").decode("utf-8")
+                for name in ("USER.md", "MEMORY.md")
+            }
+
         return MemoryService(
             memory,
             llm=self._llm_client,
             config=_extraction_service_config(self._config),
             host="octop-harness",
-            manual_documents_provider=(
-                lambda: {
-                    name: (workspace.download_bytes(name) or b"").decode("utf-8") for name in ("USER.md", "MEMORY.md")
-                }
-            )
-            if workspace is not None
-            else None,
+            manual_documents_provider=_documents if workspace is not None else None,
         )
 
     def service_for_configurable(self, configurable: Mapping[str, Any]) -> MemoryService | None:
@@ -114,7 +119,7 @@ class MemoryRuntime:
         resolver = self._config.memory_namespace_resolver
         if resolver is None:  # pragma: no cover - guarded by _per_turn
             return self._service
-        from octop_harness.isolation import resolve_memory_namespace
+        from octop_harness.isolation import resolve_memory_namespace, resolve_write_root
 
         try:
             namespace = resolve_memory_namespace(
@@ -122,14 +127,17 @@ class MemoryRuntime:
                 configurable,
                 default=self._default_namespace,
             )
+            root: str | None = None
+            if self._config.write_root_resolver is not None:
+                root = resolve_write_root(self._config.write_root_resolver, configurable)
         except Exception:
             logger.warning("campus: memory namespace resolver failed; skipping memory", exc_info=True)
             return None
-        if namespace == self._default_namespace:
+        if namespace == self._default_namespace and root is None:
             return self._service
-        return self._service_for_namespace(namespace)
+        return self._service_for_namespace(namespace, root=root)
 
-    def _service_for_namespace(self, namespace: str) -> MemoryService | None:
+    def _service_for_namespace(self, namespace: str, *, root: str | None = None) -> MemoryService | None:
         with self._lifecycle_lock:
             existing = self._namespace_services.get(namespace)
             if existing is not None:
@@ -145,11 +153,12 @@ class MemoryRuntime:
                     self._namespace_identities[namespace] = identity
                 else:
                     memory = self._construct_memory(namespace)
-                service = self._make_service(memory)
+                service = self._make_service(memory, root=root)
             except Exception:
                 logger.warning("campus: could not open memory namespace %s", namespace, exc_info=True)
                 return None
             self._namespace_services[namespace] = service
+            self._namespace_roots[namespace] = root
             return service
 
     def all_services(self) -> list[MemoryService]:
@@ -240,6 +249,7 @@ class MemoryRuntime:
             "service": service,
             "service_resolver": self._service_resolver,
             "all_services": self._all_services,
+            "write_root_resolver": cfg.write_root_resolver,
             "recall_inject_enabled": cfg.memory_recall_inject_enabled,
             "capture_enabled": cfg.memory_capture_enabled,
             "extract_idle_seconds": extract_idle_seconds,
@@ -319,6 +329,7 @@ class MemoryRuntime:
             namespace_identities = list(self._namespace_identities.values())
             self._namespace_identities.clear()
             self._namespace_services.clear()
+            self._namespace_roots.clear()
             self._memory_key = None
             self._memory = None
             self._service = None

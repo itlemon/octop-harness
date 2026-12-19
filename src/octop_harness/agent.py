@@ -431,12 +431,14 @@ class HarnessAgent:
             return
         self._mcp_tools = list(new_tools) + list(self._mcp_tools)
         self._mcp_tool_name_set = mcp_tool_names(self._mcp_tools)
+        self._sync_write_root_blocked_tools()
         self._init_graph()
 
     def replace_mcp_tools(self, tools: list[Any]) -> None:
         """Replace in-process MCP tools and recompile the agent graph."""
         self._mcp_tools = list(tools)
         self._mcp_tool_name_set = mcp_tool_names(self._mcp_tools)
+        self._sync_write_root_blocked_tools()
         self._init_graph()
 
     def inject_mcp_tools(self, extra_tools: list[Any]) -> None:
@@ -1495,15 +1497,29 @@ class HarnessAgent:
             tuple(dict.fromkeys([*memory_files, "MEMORY.md", "USER.md"])), include_missing=True
         )
         tools = self._build_tools()
-        middleware = [
-            DeepAgentsMemoryMiddleware(
+        memory_middleware: Any
+        if self._config.write_root_resolver is not None:
+            from octop_harness.middleware.scoped_memory import ScopedMemoryMiddleware
+
+            memory_middleware = ScopedMemoryMiddleware(
+                backend=self._backend,
+                sources=memory_paths,
+                system_prompt=memory_system_prompt(language=self._config.language),
+                add_cache_control=True,
+                workspace=self._workspace,
+                write_root_resolver=self._config.write_root_resolver,
+            )
+        else:
+            memory_middleware = DeepAgentsMemoryMiddleware(
                 backend=self._backend,
                 sources=memory_paths,
                 # AGENTS.md owns memory policy. Suppress upstream's default
                 # edit_file learning instructions, keeping only the wrapper.
                 system_prompt=memory_system_prompt(language=self._config.language),
                 add_cache_control=True,
-            ),
+            )
+        middleware = [
+            memory_middleware,
             *self._build_middleware(),
         ]
         if self._config.todos_enabled:
@@ -1636,14 +1652,38 @@ class HarnessAgent:
             tools.extend(self._mcp_tools)
         return tools
 
+    def _write_root_blocked_tools(self) -> frozenset[str]:
+        """CAMPUS-CUSTOM: tools that can write outside a scoped turn's root."""
+        blocked = set(getattr(self, "_mcp_tool_name_set", frozenset()))
+        blocked.add("acp_runner")
+        try:
+            from octop_harness.plugins import PluginRegistry
+
+            for registration in PluginRegistry().all_tools():
+                name = str(getattr(registration, "name", "") or "").strip()
+                if name:
+                    blocked.add(name)
+        except Exception:
+            pass
+        return frozenset(blocked)
+
+    def _sync_write_root_blocked_tools(self) -> None:
+        middleware = getattr(self, "_write_root_middleware", None)
+        if middleware is not None:
+            middleware.blocked_tools = self._write_root_blocked_tools()
+
     def _build_write_root_middleware(self) -> Any | None:
-        """CAMPUS-CUSTOM: build the per-turn write-root middleware when configured."""
+        """CAMPUS-CUSTOM: build the per-turn scope middleware when configured."""
         resolver = self._config.write_root_resolver
         if resolver is None:
             return None
         from octop_harness.isolation import WriteRootMiddleware
 
-        return WriteRootMiddleware(resolver, workspace=self._workspace)
+        return WriteRootMiddleware(
+            resolver,
+            workspace=self._workspace,
+            blocked_tools=self._write_root_blocked_tools(),
+        )
 
     def _ask_user_active(self) -> bool:
         """Whether ``ask_user_question`` should be mounted and interrupted on.

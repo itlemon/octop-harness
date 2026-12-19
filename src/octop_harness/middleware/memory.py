@@ -385,6 +385,7 @@ class MemoryMiddleware(AgentMiddleware[Any, Any]):
         # graph ``configurable``.
         service_resolver: Callable[[dict[str, Any]], Any | None] | None = None,
         all_services: Callable[[], list[Any]] | None = None,
+        write_root_resolver: Any | None = None,
         recall_inject_enabled: bool = True,
         recall_limit: int = 5,
         capture_enabled: bool = True,
@@ -406,6 +407,7 @@ class MemoryMiddleware(AgentMiddleware[Any, Any]):
         self._service = service
         self._service_resolver = service_resolver
         self._all_services = all_services
+        self._write_root_resolver = write_root_resolver
         self._session_services: dict[str, Any] = {}
         self._recall_inject_enabled = recall_inject_enabled
         self._recall_limit = recall_limit
@@ -1282,10 +1284,21 @@ class MemoryMiddleware(AgentMiddleware[Any, Any]):
         configurable: dict[str, Any],
     ) -> None:
         assert self._jsonl_dir is not None  # gated by caller
+        base_dir = self._jsonl_dir
+        if self._write_root_resolver is not None:
+            from octop_harness.isolation import resolve_write_root
+
+            try:
+                root = resolve_write_root(self._write_root_resolver, configurable)
+            except Exception:
+                logger.warning("MemoryMiddleware: scoped JSONL root resolution failed; skipping", exc_info=True)
+                return
+            if root:
+                base_dir = self._jsonl_dir / root
         with self._lock:
             try:
-                self._jsonl_dir.mkdir(parents=True, exist_ok=True)
-                target = self._active_file_path()
+                base_dir.mkdir(parents=True, exist_ok=True)
+                target = self._active_file_path(base_dir)
                 self._maybe_rotate(target)
 
                 base_record = {
@@ -1325,11 +1338,12 @@ class MemoryMiddleware(AgentMiddleware[Any, Any]):
                     exc_info=True,
                 )
 
-    def _active_file_path(self) -> Path:
-        assert self._jsonl_dir is not None
+    def _active_file_path(self, base_dir: Path | None = None) -> Path:
+        directory = base_dir if base_dir is not None else self._jsonl_dir
+        assert directory is not None
         # Local-time date so overnight rotation matches operator expectation.
         date_str = datetime.now().astimezone().strftime("%Y-%m-%d")
-        return self._jsonl_dir / f"{date_str}.jsonl"
+        return directory / f"{date_str}.jsonl"
 
     def _maybe_rotate(self, target: Path) -> None:
         try:

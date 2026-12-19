@@ -171,17 +171,148 @@ class TestWriteRootMiddleware:
         assert isinstance(result, ToolMessage)
         assert result.status == "error"
 
-    def test_read_tools_are_untouched(self, tmp_path: Path) -> None:
+    def test_read_tools_are_confined_to_the_scope(self, tmp_path: Path) -> None:
         mw = self._mw(tmp_path, lambda _c: "users/1")
-        request = _request("read_file", {"file_path": "users/2/a.txt"})
+        for raw, expected in (
+            ("notes/a.txt", "users/1/notes/a.txt"),
+            ("users/2/a.txt", "users/1/users/2/a.txt"),
+            ("users/1/own.txt", "users/1/own.txt"),
+        ):
+            request = _request("read_file", {"file_path": raw})
+            seen: list[str] = []
+
+            def handler(item: ToolCallRequest, seen: list[str] = seen) -> ToolMessage:
+                seen.append(item.tool_call["args"]["file_path"])
+                return ToolMessage(content="ok", name="read_file", tool_call_id="call-1")
+
+            result = mw.wrap_tool_call(request, handler)
+            assert isinstance(result, ToolMessage) and result.content == "ok"
+            assert seen == [expected]
+
+    def test_absolute_read_outside_scope_is_rejected(self, tmp_path: Path) -> None:
+        mw = self._mw(tmp_path, lambda _c: "users/1")
+        raw = str((tmp_path / "users" / "2" / "a.txt").resolve())
+        request = _request("read_file", {"file_path": raw})
+
+        def handler(_item: ToolCallRequest) -> ToolMessage:
+            raise AssertionError("outside-root read must not run")
+
+        result = mw.wrap_tool_call(request, handler)
+        assert isinstance(result, ToolMessage)
+        assert result.status == "error"
+
+    def test_pathless_reads_default_to_scope(self, tmp_path: Path) -> None:
+        mw = self._mw(tmp_path, lambda _c: "users/1")
+        for name in ("ls", "glob", "grep"):
+            request = _request(name, {})
+            seen: list[dict[str, Any]] = []
+
+            def handler(
+                item: ToolCallRequest,
+                seen: list[dict[str, Any]] = seen,
+                tool_name: str = name,
+            ) -> ToolMessage:
+                seen.append(dict(item.tool_call["args"]))
+                return ToolMessage(content="ok", name=tool_name, tool_call_id="call-1")
+
+            mw.wrap_tool_call(request, handler)
+            assert seen[0]["path"] == "users/1"
+
+    def test_base_dir_cannot_escape_scope(self, tmp_path: Path) -> None:
+        mw = self._mw(tmp_path, lambda _c: "users/1")
+        raw_args = {"file_path": "pwn.txt", "base_dir": "users/2", "content": "x"}
+        request = _request("write_file", raw_args)
+
+        def handler(_item: ToolCallRequest) -> ToolMessage:
+            raise AssertionError("base_dir escape must not run")
+
+        result = mw.wrap_tool_call(request, handler)
+        assert isinstance(result, ToolMessage)
+        assert result.status == "error"
+
+    def test_base_dir_inside_scope_is_rebased(self, tmp_path: Path) -> None:
+        mw = self._mw(tmp_path, lambda _c: "users/1")
+        request = _request(
+            "write_file",
+            {"file_path": "pwn.txt", "base_dir": "users/1/sub", "content": "x"},
+        )
+        seen: list[dict[str, Any]] = []
+
+        def handler(item: ToolCallRequest) -> ToolMessage:
+            seen.append(dict(item.tool_call["args"]))
+            return ToolMessage(content="ok", name="write_file", tool_call_id="call-1")
+
+        mw.wrap_tool_call(request, handler)
+        assert seen[0]["file_path"] == "users/1/sub/pwn.txt"
+        assert "base_dir" not in seen[0]
+
+    def test_env_file_tools_are_scoped(self, tmp_path: Path) -> None:
+        mw = self._mw(tmp_path, lambda _c: "users/1")
+        request = _request("write_env_file", {"file": ".env", "updates": {"A": "B"}})
+        seen: list[dict[str, Any]] = []
+
+        def handler(item: ToolCallRequest) -> ToolMessage:
+            seen.append(dict(item.tool_call["args"]))
+            return ToolMessage(content="ok", name="write_env_file", tool_call_id="call-1")
+
+        mw.wrap_tool_call(request, handler)
+        assert seen[0]["file"] == "users/1/.env"
+
+        escape = _request("read_env_file", {"file": "../users/2/.env"})
+
+        def deny(_item: ToolCallRequest) -> ToolMessage:
+            raise AssertionError("env escape must not run")
+
+        result = mw.wrap_tool_call(escape, deny)
+        assert isinstance(result, ToolMessage)
+        assert result.status == "error"
+
+    def test_send_file_is_scoped(self, tmp_path: Path) -> None:
+        mw = self._mw(tmp_path, lambda _c: "users/1")
+        request = _request("send_file_to_user", {"file_path": "report.md"})
         seen: list[str] = []
 
         def handler(item: ToolCallRequest) -> ToolMessage:
             seen.append(item.tool_call["args"]["file_path"])
-            return ToolMessage(content="ok", name="read_file", tool_call_id="call-1")
+            return ToolMessage(content="ok", name="send_file_to_user", tool_call_id="call-1")
 
         mw.wrap_tool_call(request, handler)
-        assert seen == ["users/2/a.txt"]
+        assert seen == ["users/1/report.md"]
+
+        escape = _request("send_file_to_user", {"file_path": "../../users/2/a.md"})
+
+        def deny(_item: ToolCallRequest) -> ToolMessage:
+            raise AssertionError("send_file escape must not run")
+
+        result = mw.wrap_tool_call(escape, deny)
+        assert isinstance(result, ToolMessage)
+        assert result.status == "error"
+
+    def test_blocked_tools_are_refused_while_scoped(self, tmp_path: Path) -> None:
+        mw = WriteRootMiddleware(
+            lambda _c: "users/1",
+            workspace=_workspace(tmp_path),
+            blocked_tools=frozenset({"mcp__fs__write"}),
+        )
+        request = _request("mcp__fs__write", {"path": "/tmp/x"})
+        result = mw.wrap_tool_call(request, lambda _r: ToolMessage(content="ok", name="t", tool_call_id="call-1"))
+        assert isinstance(result, ToolMessage)
+        assert result.status == "error"
+
+    def test_scope_context_is_set_for_the_tool_call(self, tmp_path: Path) -> None:
+        from octop_harness.isolation import current_write_root
+
+        mw = self._mw(tmp_path, lambda _c: "users/1")
+        request = _request("write_file", {"file_path": "a.txt", "content": "x"})
+        seen: list[str | None] = []
+
+        def handler(_item: ToolCallRequest) -> ToolMessage:
+            seen.append(current_write_root())
+            return ToolMessage(content="ok", name="write_file", tool_call_id="call-1")
+
+        mw.wrap_tool_call(request, handler)
+        assert seen == ["users/1"]
+        assert current_write_root() is None
 
     def test_shell_execute_is_blocked_while_scoped(self, tmp_path: Path) -> None:
         mw = self._mw(tmp_path, lambda _c: "users/1")
@@ -428,3 +559,107 @@ class TestMemoryRuntimePerTurnNamespaces:
         assert WriteRootMiddleware in types
         assert FilesystemGuardMiddleware in types
         assert types.index(WriteRootMiddleware) < types.index(FilesystemGuardMiddleware)
+
+
+class TestScopedMemoryDocuments:
+    def test_user_docs_are_loaded_from_scope(self, tmp_path: Path) -> None:
+        from types import SimpleNamespace
+
+        from octop_harness.middleware.scoped_memory import ScopedMemoryMiddleware
+
+        class _Backend:
+            def download_files(self, paths: list[str]) -> list[Any]:
+                return [SimpleNamespace(error=None, content=b"shared") for _ in paths]
+
+        class _Ws:
+            def download_bytes(self, path: str) -> bytes | None:
+                table = {
+                    "users/1/USER.md": b"alice profile",
+                    "users/1/MEMORY.md": b"alice notes",
+                }
+                return table.get(path)
+
+        mw = ScopedMemoryMiddleware(
+            backend=_Backend(),
+            sources=["/ws/AGENTS.md", "/ws/USER.md", "/ws/MEMORY.md"],
+            system_prompt="<agent_memory>{agent_memory}</agent_memory>",
+            workspace=_Ws(),
+            write_root_resolver=lambda cfg: f"users/{cfg.get('user')}",
+        )
+        update = mw.before_agent({}, None, {"configurable": {"user": "1"}})
+        contents = update["memory_contents"]
+        assert contents["/ws/AGENTS.md"] == "shared"
+        assert contents["/ws/USER.md"] == "alice profile"
+        assert contents["/ws/MEMORY.md"] == "alice notes"
+
+    def test_unscoped_turn_uses_upstream_loading(self, tmp_path: Path) -> None:
+        from types import SimpleNamespace
+
+        from octop_harness.middleware.scoped_memory import ScopedMemoryMiddleware
+
+        class _Backend:
+            def download_files(self, paths: list[str]) -> list[Any]:
+                return [SimpleNamespace(error=None, content=b"root") for _ in paths]
+
+        class _Ws:
+            def download_bytes(self, path: str) -> bytes | None:
+                raise AssertionError("unscoped turn must not read a scoped file")
+
+        mw = ScopedMemoryMiddleware(
+            backend=_Backend(),
+            sources=["/ws/USER.md"],
+            system_prompt="<agent_memory>{agent_memory}</agent_memory>",
+            workspace=_Ws(),
+            write_root_resolver=lambda _cfg: None,
+        )
+        update = mw.before_agent({}, None, {"configurable": {"user": "1"}})
+        assert update["memory_contents"] == {"/ws/USER.md": "root"}
+
+
+class TestScopedJsonl:
+    def test_jsonl_writes_under_user_root(self, tmp_path: Path) -> None:
+        from langchain_core.messages import HumanMessage
+
+        mw = MemoryMiddleware(
+            service=None,
+            jsonl_enabled=True,
+            jsonl_dir=tmp_path / "sessions",
+            write_root_resolver=lambda cfg: "users/1",
+        )
+        mw._write_jsonl([HumanMessage(content="hello")], {"user": "1", "thread_id": "t"})
+        files = list((tmp_path / "sessions").rglob("*.jsonl"))
+        assert len(files) == 1
+        assert "users/1" in files[0].as_posix()
+        assert not (tmp_path / "sessions").glob("*.jsonl") or list((tmp_path / "sessions").glob("*.jsonl")) == []
+
+
+class TestScopedMediaOutput:
+    def test_generated_media_lands_under_scope(self, tmp_path: Path) -> None:
+        import asyncio
+
+        from octop_harness.isolation import reset_write_root, set_write_root
+        from octop_harness.media.artifacts import WorkspaceMediaArtifactStore
+        from octop_harness.media.models import GeneratedMedia
+
+        uploaded: list[str] = []
+
+        class _Ws:
+            def materialize_local(self, path: str) -> None:
+                return None
+
+            async def aupload_bytes(self, path: str, data: bytes) -> None:
+                uploaded.append(path)
+
+        store = WorkspaceMediaArtifactStore(_Ws(), output_dir="generated")  # type: ignore[arg-type]
+        token = set_write_root("users/1")
+        try:
+            asyncio.run(
+                store.store(
+                    [GeneratedMedia(data=b"x", media_type="image/png", extension="png")],
+                    kind="image",
+                    prefix="img",
+                )
+            )
+        finally:
+            reset_write_root(token)
+        assert uploaded and uploaded[0].startswith("users/1/generated/image/")

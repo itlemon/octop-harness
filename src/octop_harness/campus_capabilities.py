@@ -21,4 +21,8 @@ CAPABILITIES: dict[str, bool] = {
     # ``HarnessAgentConfig.write_root_resolver`` confines filesystem write
     # tools to a workspace-relative subroot for the current turn.
     "per_turn_write_root": True,
+    # Filesystem and builtin read/write tools are confined to the same root;
+    # USER.md / MEMORY.md are loaded from the turn's scope root.
+    "per_turn_read_scope": True,
+    "per_turn_scoped_memory_documents": True,
 }
