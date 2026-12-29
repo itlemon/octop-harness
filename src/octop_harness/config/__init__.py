@@ -504,6 +504,28 @@ def _optional_session_header(raw: Any) -> str | None:
     return header or None
 
 
+def _normalize_unsupported_params(raw: Any) -> tuple[str, ...]:
+    """Return unique request-field names, preserving the caller's order."""
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        items: tuple[Any, ...] | list[Any] = (raw,)
+    elif isinstance(raw, list | tuple):
+        items = raw
+    else:
+        raise ValueError("unsupported_params must be a sequence of parameter names")
+    names: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f"unsupported_params contains an invalid name: {item!r}")
+        name = item.strip()
+        if name not in seen:
+            seen.add(name)
+            names.append(name)
+    return tuple(names)
+
+
 @dataclass
 class ProviderConfig:
     """Connection info for an LLM provider plus its catalog of models."""
@@ -524,6 +546,23 @@ class ProviderConfig:
     # most OpenAI-compatible vendors omit usage from streams without it.
     # Disable for relays that reject the ``stream_options`` field.
     stream_usage: bool = True
+    # openai protocol only. Requests use the Responses API as a stateless
+    # stream: ``store`` is false, ``previous_response_id`` is omitted, and the
+    # call always streams. The leading system message becomes ``instructions``;
+    # later system roles are sent as ``developer``. Encrypted reasoning is
+    # included so it can be replayed without server-side response state.
+    # Chat Completions fallback is not used. Which parameters the endpoint
+    # rejects is ``unsupported_params``, not part of this flag.
+    stateless_responses: bool = False
+    # openai protocol only. Request fields, including the same names inside
+    # ``extra_body``, that this endpoint rejects. Hosts name them; harness
+    # does not infer an endpoint or a credential type from the list.
+    unsupported_params: tuple[str, ...] = ()
+    # Optional per-request credential source. When set, the OpenAI client calls
+    # it before each request instead of reusing ``api_key``, so hosts can renew
+    # short-lived credentials without rebuilding agents. ``api_key`` stays
+    # required as the initial credential. Not serialized.
+    api_key_provider: Callable[[], str] | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if not self.id:
@@ -534,6 +573,11 @@ class ProviderConfig:
             raise ValueError("ProviderConfig.api_key is required")
         if self.protocol not in ("openai", "anthropic", "bedrock"):
             raise ValueError(f"Unsupported provider protocol: {self.protocol!r}")
+        if not isinstance(self.stateless_responses, bool):
+            raise ValueError("stateless_responses must be a bool")
+        self.unsupported_params = _normalize_unsupported_params(self.unsupported_params)
+        if self.protocol != "openai" and (self.stateless_responses or self.unsupported_params):
+            raise ValueError("stateless_responses and unsupported_params require protocol='openai'")
         if self.protocol == "bedrock" and any(model.native_tool_search for model in self.models):
             raise ValueError("native_tool_search is only supported for openai and anthropic protocols")
         if self.session_header is not None:
@@ -575,6 +619,8 @@ class ProviderConfig:
             "session_header": self.session_header,
             "models": [m.to_dict() for m in self.models],
             "stream_usage": self.stream_usage,
+            "stateless_responses": self.stateless_responses,
+            "unsupported_params": list(self.unsupported_params),
         }
 
     @classmethod
@@ -590,6 +636,8 @@ class ProviderConfig:
             session_header=_optional_session_header(data.get("session_header")),
             models=[ModelConfig.from_dict(m) for m in data.get("models") or []],
             stream_usage=bool(data.get("stream_usage", True)),
+            stateless_responses=bool(data.get("stateless_responses", False)),
+            unsupported_params=_normalize_unsupported_params(data.get("unsupported_params")),
         )
 
 
@@ -777,9 +825,9 @@ class HarnessAgentConfig:
     media_offload_min_bytes: int = 4 * 1024  # skip blocks below this size
     media_offload_dir: str = ".media-cache"  # root-relative fragment or complete storage path
 
-    # Automatic conversation compaction. ``None`` keeps deepagents' defaults
-    # (85% of the context window to trigger, 10% kept, when the model profile
-    # exposes ``max_input_tokens``). ``summarization_enabled=False`` turns off
+    # Automatic conversation compaction. ``None`` uses the harness default:
+    # trigger at 80% of the window or 200k tokens, whichever comes first, and
+    # keep the smaller of 10% and 15k tokens. ``summarization_enabled=False`` turns off
     # that trigger and tool-argument truncation. The middleware stays installed
     # so ``/compact`` and a real context-window overflow can still summarize,
     # and an earlier summary stays applied on later turns.
@@ -804,6 +852,8 @@ class HarnessAgentConfig:
     # —— i18n ——
     language: Literal["en", "zh"] = "zh"
     default_timezone: str | None = None
+    # Include the local turn start time only in outgoing chat requests.
+    inject_current_time: bool = True
 
     # —— Optional web-search builtin tools ——
     # Auto by default: every provider whose required env vars are set is
@@ -939,6 +989,9 @@ class HarnessAgentConfig:
     memory_aux_max_retries: int = 2
     # Exponential delay: base * 2**attempt, capped at 60 seconds.
     memory_aux_retry_backoff_s: float = 1.0
+    # Optional runtime hook notified when background/auxiliary LLM calls
+    # (such as memory extraction) finish with token usage metadata.
+    on_aux_usage: Callable[[Any], None] | None = None
 
     # ------------------------------------------------------------------
     # Validation
@@ -963,6 +1016,8 @@ class HarnessAgentConfig:
                 seen_ids.add(p.id)
         if self.session_log_max_bytes <= 0:
             raise ValueError("session_log_max_bytes must be positive")
+        if not isinstance(self.inject_current_time, bool):
+            raise ValueError("inject_current_time must be a boolean")
 
         if self.memory_aux_max_tokens is not None and self.memory_aux_max_tokens < 1:
             raise ValueError(f"memory_aux_max_tokens must be >= 1, got {self.memory_aux_max_tokens!r}")
@@ -1130,6 +1185,7 @@ class HarnessAgentConfig:
             "response_format",
             "memory_namespace_resolver",
             "write_root_resolver",
+            "on_aux_usage",
         },
     )
 
@@ -1234,6 +1290,7 @@ class HarnessAgentConfig:
             "debug": self.debug,
             "language": self.language,
             "default_timezone": self.default_timezone,
+            "inject_current_time": self.inject_current_time,
             "decision": self.decision.to_dict() if self.decision is not None else None,
         }
         # Backend: serialize only if it's a string or dict spec; live instances skipped.
