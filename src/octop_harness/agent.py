@@ -25,7 +25,7 @@ from octop_harness.backends.utils import DEFENSIVE_OP_ERRORS
 from octop_harness.backends.workspace import DEFAULT_MEMORY_FILES, BackendWorkspace
 from octop_harness.builtin.tools import browser_use, web_fetch
 from octop_harness.builtin.tools.ask_user import ASK_USER_TOOL_NAME, ask_user_question
-from octop_harness.builtin.tools.current_time import CurrentTimeTool
+from octop_harness.builtin.tools.current_time import CurrentTimeTool, turn_time_reference
 from octop_harness.builtin.tools.desktop_screenshot import build_desktop_screenshot_tool
 from octop_harness.builtin.tools.env_file import build_env_file_tools
 from octop_harness.builtin.tools.media_generation import build_media_generation_tools
@@ -46,6 +46,7 @@ from octop_harness.memory.policy import (
 from octop_harness.middleware.bootstrap import BootstrapMiddleware, bootstrap_marker_exists
 from octop_harness.middleware.checkpoint_ts import CheckpointTsMiddleware
 from octop_harness.middleware.context_usage import ContextUsageMiddleware
+from octop_harness.middleware.current_time import TURN_TIME_KEY, CurrentTimeContextMiddleware
 from octop_harness.middleware.file_capture import FileCaptureMiddleware
 from octop_harness.middleware.file_changes import FileChangeTracker
 from octop_harness.middleware.mcp_tool_error import McpToolErrorMiddleware
@@ -542,6 +543,8 @@ class HarnessAgent:
     def clear_thread_model(self, thread_id: str) -> None:
         self._thread_models.pop(thread_id, None)
 
+    _CANCEL_DRAIN_TIMEOUT_S: float = 5.0
+
     async def _iter_until_cancelled(
         self,
         source: AsyncIterator[Any],
@@ -566,20 +569,16 @@ class HarnessAgent:
                 except BaseException:
                     next_task.cancel()
                     cancel_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await next_task
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await asyncio.wait_for(next_task, timeout=self._CANCEL_DRAIN_TIMEOUT_S)
                     with contextlib.suppress(asyncio.CancelledError):
                         await cancel_task
                     raise
 
                 if cancel_event.is_set():
                     next_task.cancel()
-                    with contextlib.suppress(
-                        asyncio.CancelledError,
-                        StopAsyncIteration,
-                        Exception,
-                    ):
-                        await next_task
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await asyncio.wait_for(next_task, timeout=self._CANCEL_DRAIN_TIMEOUT_S)
                     cancel_task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
                         await cancel_task
@@ -595,8 +594,8 @@ class HarnessAgent:
         finally:
             close = getattr(it, "aclose", None)
             if close is not None:
-                with contextlib.suppress(Exception):
-                    await close()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await asyncio.wait_for(close(), timeout=self._CANCEL_DRAIN_TIMEOUT_S)
 
     async def call(
         self,
@@ -645,7 +644,15 @@ class HarnessAgent:
         ctx = build_runtime_ctx(self, req)
 
         async def _stream(prepared: ChatRequest) -> AsyncGenerator[Any, None]:
-            messages, config, proto = self._prepare_call(prepared, protocol)
+            if kwargs.get("resume_checkpoint") is not None:
+                proto = self._get_protocol(protocol)
+                if proto.name != "langgraph" or prepared.messages:
+                    raise ValueError("A model resume requires LangGraph and no new messages")
+                messages: list[Any] = []
+                config = prepared.to_runnable_config()
+                self._stamp_turn_time(config)
+            else:
+                messages, config, proto = self._prepare_call(prepared, protocol)
             thread_id = prepared.thread_id or ""
             cancel_event = asyncio.Event()
             if thread_id:
@@ -668,7 +675,7 @@ class HarnessAgent:
                                 }
                             yield chunk
             finally:
-                if thread_id:
+                if thread_id and self._cancel_events.get(thread_id) is cancel_event:
                     self._cancel_events.pop(thread_id, None)
 
         from octop_harness.observability.logging import logging_scope
@@ -711,6 +718,7 @@ class HarnessAgent:
             raise ValueError(msg)
         config = dict(self._hitl_resume_configs.get(thread_id, {"configurable": {"thread_id": thread_id}}))
         config["configurable"] = deepcopy(config["configurable"])
+        self._stamp_turn_time(config)
         paused = False
         options = {"durability": durability} if durability is not None else {}
         async with self._invocation():
@@ -723,12 +731,24 @@ class HarnessAgent:
             if previous_scope and previous_scope != thread_id:
                 self._file_changes.rebind_scope(previous_scope, thread_id)
                 self._file_change_scope_alias[thread_id] = thread_id
-            with session_header_scope(thread_id):
-                async with contextlib.aclosing(resume_stream(thread_id, decisions, config, **options)) as chunks:
-                    async for chunk in chunks:
-                        if isinstance(chunk, dict) and chunk.get("type") == "hitl_required":
-                            paused = True
-                        yield chunk
+            cancel_event = asyncio.Event()
+            if thread_id:
+                self._cancel_events[thread_id] = cancel_event
+            try:
+                with session_header_scope(thread_id):
+                    async with contextlib.aclosing(
+                        self._iter_until_cancelled(
+                            resume_stream(thread_id, decisions, config, **options),
+                            cancel_event,
+                        )
+                    ) as chunks:
+                        async for chunk in chunks:
+                            if isinstance(chunk, dict) and chunk.get("type") == "hitl_required":
+                                paused = True
+                            yield chunk
+            finally:
+                if thread_id and self._cancel_events.get(thread_id) is cancel_event:
+                    self._cancel_events.pop(thread_id, None)
         if not paused:
             self._hitl_resume_configs.pop(thread_id, None)
 
@@ -1735,7 +1755,7 @@ class HarnessAgent:
             )
             return []
 
-    def _build_middleware(self) -> list[Any]:  # noqa: PLR0912
+    def _build_middleware(self) -> list[Any]:  # noqa: PLR0912, PLR0915
         """Assemble the middleware chain in declared execution order.
 
         Order: bootstrap (front-loaded) → router → model_settings → session_header →
@@ -1744,7 +1764,7 @@ class HarnessAgent:
         (write snapshots; also attached to every subagent spec) → mcp_tools →
         retry → pii → media_offload → checkpoint_ts → memory → user middleware → team →
         conversation_mode → decision (only when enabled) → tools_filter → tool search →
-        task tool ordering → refusal passthrough → context_usage.
+        task tool ordering → turn time → refusal passthrough → context_usage.
 
         ``RefusalPassthroughMiddleware`` replaces deepagents' tail
         ``ModelRefusalMiddleware`` by name, so it runs innermost regardless of
@@ -1907,6 +1927,7 @@ class HarnessAgent:
         if cfg.task_tool_last:
             chain.append(TaskToolLastMiddleware())
 
+        chain.append(CurrentTimeContextMiddleware(language=cfg.language))
         chain.append(RefusalPassthroughMiddleware())
 
         # The refusal slot forwards the fully assembled outbound request for capture.
@@ -2274,6 +2295,14 @@ class HarnessAgent:
     # Internal: invocation
     # ------------------------------------------------------------------
 
+    def _stamp_turn_time(self, config: dict[str, Any]) -> None:
+        """Snapshot at dispatch or explicit resume, never at agent creation or enqueue."""
+        cfg = self._config
+        if cfg.inject_current_time and not (cfg.managed_runner or "").strip():
+            config["configurable"][TURN_TIME_KEY] = turn_time_reference(cfg.default_timezone, language=cfg.language)
+        else:
+            config["configurable"].pop(TURN_TIME_KEY, None)
+
     def _prepare_call(
         self,
         request: ChatRequest | str | dict[str, Any],
@@ -2284,7 +2313,9 @@ class HarnessAgent:
         Shared by ``call`` / ``stream`` / ``stream_events``.
         """
         req = ChatRequest.coerce(request)
-        return req.normalize_messages(), req.to_runnable_config(), self._get_protocol(protocol)
+        config = req.to_runnable_config()
+        self._stamp_turn_time(config)
+        return req.normalize_messages(), config, self._get_protocol(protocol)
 
     def _get_protocol(self, name: str | None) -> ChatProtocol:
         """Resolve a protocol by name (cached). ``None`` → config default."""
